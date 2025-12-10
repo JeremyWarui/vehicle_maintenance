@@ -164,6 +164,49 @@ def highlight_overdue(row):
     return [""] * len(row)
 
 
+def _get_query_params():
+    """Return a plain dict of query params in a version-compatible way.
+
+    Newer Streamlit exposes `st.query_params` (dict-like). Older versions
+    used `st.experimental_get_query_params()`. Try both and return a simple
+    dict to callers.
+    """
+    if hasattr(st, "query_params"):
+        try:
+            return dict(st.query_params or {})
+        except Exception:
+            pass
+    if hasattr(st, "experimental_get_query_params"):
+        try:
+            return st.experimental_get_query_params() or {}
+        except Exception:
+            pass
+    return {}
+
+
+def _set_query_params(params: dict):
+    """Set query params in a version-compatible way.
+
+    Prefer direct assignment to `st.query_params` when available. Fall back
+    to `st.experimental_set_query_params` if present. Raise an exception if
+    neither is available so callers can fallback to a user-visible message.
+    """
+    if hasattr(st, "query_params"):
+        try:
+            # Newer Streamlit allows assigning a dict to `st.query_params`.
+            st.query_params = params
+            return
+        except Exception:
+            pass
+    if hasattr(st, "experimental_set_query_params"):
+        try:
+            st.experimental_set_query_params(**params)
+            return
+        except Exception:
+            pass
+    raise RuntimeError("No compatible query-params API available")
+
+
 st.subheader("Maintenance Records")
 # Display the styled dataframe; overdue rows will be lightly highlighted
 st.dataframe(df_display.style.apply(
@@ -175,3 +218,133 @@ st.download_button(
     "maintenance_history.csv",
     "text/csv",
 )
+
+
+# --- Editable record UI -------------------------------------------------
+st.markdown("---")
+st.subheader("Edit a Record")
+
+# `df` at this point contains the filtered records and includes the original
+# database `id` column (we dropped it only for display). Build a list of
+# choices for the user to pick which record to edit.
+if df.empty:
+    st.info("No records available to edit.")
+else:
+    options = []
+    label_to_index = {}
+    for idx, row in df.reset_index(drop=True).iterrows():
+        rid = row.get("id")
+        vehicle = row.get("vehicle", "")
+        sd = row.get("service_date")
+        try:
+            sd_str = pd.to_datetime(sd, errors="coerce")
+            sd_str = sd_str.date().isoformat() if pd.notna(sd_str) else ""
+        except Exception:
+            sd_str = ""
+        typ = row.get("maintenance_type", "")
+        label = f"{rid} — {vehicle} — {sd_str} — {typ}"
+        options.append(label)
+        label_to_index[label] = idx
+
+    selected_label = st.selectbox("Select record to edit", options)
+    sel_idx = label_to_index.get(selected_label)
+    record = df.reset_index(drop=True).iloc[sel_idx]
+
+    # Build a simple edit form. Use text inputs to avoid Streamlit date widget
+    # quirks and keep the form resilient to missing values.
+    with st.form("edit_record_form"):
+        service_date_in = st.text_input(
+            "Service Date (YYYY-MM-DD)",
+            value=str(record.get("service_date", "")) or "",
+        )
+        maintenance_type_in = st.text_input(
+            "Maintenance Type", value=str(record.get("maintenance_type", ""))
+        )
+        description_in = st.text_area(
+            "Description", value=str(record.get("description", ""))
+        )
+        # Mileage may exist as `mileage` or `mileage_service` depending on row
+        mileage_val = record.get("mileage", record.get("mileage_service", ""))
+        mileage_in = st.text_input("Mileage", value=str(mileage_val) if mileage_val is not None else "")
+        next_mileage_in = st.text_input(
+            "Next Service Mileage", value=str(record.get("next_service_mileage", ""))
+        )
+        cost_in = st.text_input("Cost", value=str(record.get("cost", "")))
+
+        submitted = st.form_submit_button("Save changes")
+
+    if submitted:
+        # Build payload mapping back to the database column names. Only set
+        # keys that have non-empty values (allow clearing by sending empty
+        # strings is possible if desired — here we only send values provided).
+        payload = {}
+        if service_date_in:
+            payload["service_date"] = service_date_in
+        else:
+            payload["service_date"] = None
+
+        payload["maintenance_type"] = maintenance_type_in or None
+        payload["description"] = description_in or None
+
+        # Mileage fields: prefer `mileage` column but fall back if needed.
+        if mileage_in:
+            try:
+                payload["mileage_service"] = int(float(mileage_in))
+            except Exception:
+                payload["mileage_service"] = mileage_in
+
+        if next_mileage_in:
+            try:
+                payload["next_service_mileage"] = int(float(next_mileage_in))
+            except Exception:
+                payload["next_service_mileage"] = next_mileage_in
+
+        if cost_in:
+            try:
+                payload["cost"] = float(cost_in)
+            except Exception:
+                payload["cost"] = cost_in
+
+        # Persist to Supabase using the cached `supabase` client
+        try:
+            # Some Supabase client versions (or PostgREST configurations)
+            # don't support chaining `.select()` after `.update()` and will
+            # raise an attribute error like the one seen in your logs.
+            # To be compatible across client versions, perform the UPDATE and
+            # then explicitly SELECT the row by id to confirm the change.
+            resp = supabase.table("maintenance_records").update(payload).eq("id", record.get("id")).execute()
+
+            # Inspect the response object for error/data fields and act
+            # accordingly. Do not print debug information in production.
+            resp_data = getattr(resp, "data", None)
+            resp_error = getattr(resp, "error", None)
+
+            if resp_error:
+                st.error(f"Failed to save changes: {resp_error}")
+            else:
+                # Query the updated row explicitly to confirm the change and
+                # to get a returned representation across client versions.
+                try:
+                    sel = supabase.table("maintenance_records").select("*").eq("id", record.get("id")).execute()
+                    sel_data = getattr(sel, "data", None)
+                    sel_err = getattr(sel, "error", None)
+                    # Do not expose raw DB responses in production UI
+                    if sel_err:
+                        st.error(f"Update appeared to run but selecting row failed: {sel_err}")
+                    elif sel_data:
+                        st.success("Record updated successfully.")
+                        try:
+                            st.experimental_rerun()
+                        except Exception:
+                            try:
+                                params = _get_query_params()
+                                params["_updated"] = [str(pd.Timestamp.now().timestamp())]
+                                _set_query_params(params)
+                            except Exception:
+                                st.info("Please refresh the page to see the updated record.")
+                    else:
+                        st.info("Update sent — no row was returned by subsequent select. Check database or policies.")
+                except Exception as exc2:
+                    st.error(f"Error selecting updated row: {exc2}")
+        except Exception as exc:  # pragma: no cover - surface runtime issues
+            st.error(f"Error while saving changes: {exc}")

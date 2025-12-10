@@ -39,7 +39,7 @@ st.subheader("💰 Maintenance Cost by Month")
 df["service_date"] = pd.to_datetime(df["service_date"], errors="coerce")
 # Group by month for the monthly cost trend (use apply to avoid .dt typing warnings)
 df["month"] = df["service_date"].apply(
-    lambda x: x.to_period("M").astype(str) if pd.notna(x) else ""
+    lambda x: str(x.to_period("M")) if pd.notna(x) else ""
 )
 costs = df.groupby("month")["cost"].sum().reset_index()
 st.bar_chart(costs.set_index("month"))
